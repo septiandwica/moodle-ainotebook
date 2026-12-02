@@ -325,51 +325,56 @@ class ai_client {
                     $target_files = $all_course_files;
                 }
 
-                $context_blocks = [];
-                // Prioritize top 6 matching files
-                $target_files = array_slice($target_files, 0, 6);
-
+                $topicForRag = !empty($focus_topic) ? $focus_topic : ($ainotebook->name ?? 'Course Material');
                 foreach ($target_files as $file) {
                     $filename = $file->get_filename();
-                    $extracted = self::get_cached_extracted_text($file);
-
-                    if (!empty($extracted)) {
-                        $clean = trim(preg_replace('/\s+/', ' ', $extracted));
-                        if (strlen($clean) > 20) {
-                            $context_blocks[] = "[Lecture Slide/Document: {$filename}]:\n" . substr($clean, 0, 3000);
+                    $alreadyIndexed = $DB->record_exists('ainotebook_embeddings', ['fileid' => $file->get_id()]);
+                    if (!$alreadyIndexed) {
+                        $syncRes = self::sync_stored_file_to_demi_engine($file, (int)$course->id, $topicForRag);
+                        if (is_array($syncRes) && (($syncRes['status'] ?? '') === 'success')) {
+                            $marker = new \stdClass();
+                            $marker->ainotebookid = (int)$cm->instance;
+                            $marker->fileid       = $file->get_id();
+                            $marker->chunk_index  = 0;
+                            $marker->text_content = '[Indexed in DEMI Engine pgvector: ' . $filename . ']';
+                            $marker->embedding    = json_encode([1.0]);
+                            $marker->timecreated  = time();
+                            $DB->insert_record('ainotebook_embeddings', $marker);
                             $actual_material_count++;
                         }
+                    } else {
+                        $actual_material_count++;
                     }
                 }
 
-                // Also extract Moodle Pages (Video Learning activities, lecture transcripts, embedded Bunny videos)
+                // Sync Moodle Pages (Video Learning activities, lecture transcripts, embedded Bunny videos) into DEMI Engine pgvector
                 try {
                     $course_pages = $DB->get_records('page', ['course' => $course->id]);
                     if (!empty($course_pages)) {
                         foreach ($course_pages as $cp) {
                             $page_name = $cp->name;
                             $page_content = $cp->content;
-                            
-                            $clean_page_text = trim(strip_tags($page_content));
-                            if (!empty($clean_page_text) && strlen($clean_page_text) > 10) {
-                                $context_blocks[] = "[Video Lecture / Page Activity: {$page_name}]:\n" . substr($clean_page_text, 0, 3000);
-                                $actual_material_count++;
+                            $pageSyncKey = 'mod_ainotebook_page_rag_' . (int)$course->id . '_' . (int)$cp->id;
+                            $pageHash = md5($page_name . '|' . $page_content);
+                            if (get_config('mod_ainotebook', $pageSyncKey) !== $pageHash) {
+                                $clean_page_text = trim(strip_tags($page_content));
+                                if (!empty($clean_page_text) && strlen($clean_page_text) > 10) {
+                                    self::generate_embedding_for_text($clean_page_text, (int)$course->id, $page_name);
+                                }
+                                if (preg_match('/https?:\/\/(?:vz-[a-zA-Z0-9_-]+\.b-cdn\.net|iframe\.mediadelivery\.net|video\.bunnycdn\.com)[^\s"\'<>]+/i', $page_content, $bMatch)) {
+                                    self::sync_video_material((int)$course->id, $page_name, $bMatch[0], $page_name);
+                                }
+                                set_config($pageSyncKey, $pageHash, 'mod_ainotebook');
                             }
-                            
-                            // Extract Bunny Stream video reference
-                            if (preg_match('/https?:\/\/(?:vz-[a-zA-Z0-9_-]+\.b-cdn\.net|iframe\.mediadelivery\.net|video\.bunnycdn\.com)[^\s"\'<>]+/i', $page_content, $bMatch)) {
-                                $bunny_vid_url = $bMatch[0];
-                                $context_blocks[] = "[Video Stream Reference: {$page_name}]:\nVideo Stream URL: {$bunny_vid_url}";
-                            }
+                            $actual_material_count++;
                         }
                     }
                 } catch (\Throwable $pe) {
                     // Graceful fallback
                 }
 
-                if (!empty($context_blocks)) {
-                    $material_context = implode("\n\n---\n\n", $context_blocks);
-                }
+                // Pure DEMI Engine RAG: let demi_engine retrieve semantic chunks from pgvector via course_id
+                $material_context = "";
             }
         } catch (\Throwable $t) {
             // Graceful fallback
@@ -1345,6 +1350,21 @@ class ai_client {
                 continue; // Already processed
             }
 
+            // Unified Pure DEMI Engine RAG: send raw file directly to demi_engine (/api/v1/rag/upload-file)
+            $topicName = !empty($cm->name) ? $cm->name : 'Course Material';
+            $remoteSync = self::sync_stored_file_to_demi_engine($file, (int)$cm->course, $topicName);
+            if (is_array($remoteSync) && (($remoteSync['status'] ?? '') === 'success')) {
+                $marker = new \stdClass();
+                $marker->ainotebookid = (int)$cm->instance;
+                $marker->fileid       = $file->get_id();
+                $marker->chunk_index  = 0;
+                $marker->text_content = '[Indexed in DEMI Engine pgvector: ' . $file->get_filename() . ']';
+                $marker->embedding    = json_encode([1.0]);
+                $marker->timecreated  = time();
+                $DB->insert_record('ainotebook_embeddings', $marker);
+                continue;
+            }
+
             $mimetype  = $file->get_mimetype();
             $filename  = $file->get_filename();
             $extracted = "";
@@ -1541,9 +1561,60 @@ class ai_client {
     }
 
     /**
+     * Upload a Moodle stored_file directly to DEMI Engine's unified extractor & pgvector RAG pipeline.
+     */
+    public static function sync_stored_file_to_demi_engine(\stored_file $file, int $course_id, string $topic = 'Course Material'): ?array {
+        $engine_url = get_config('mod_ainotebook', 'demi_engine_url') ?: 'http://localhost:8001';
+        $engine_key = get_config('mod_ainotebook', 'demi_engine_key') ?: 'demi_sk_live_master_2026_system';
+
+        $ext = strtolower(pathinfo($file->get_filename(), PATHINFO_EXTENSION)) ?: 'bin';
+        $tempdir = make_temp_directory('mod_ainotebook_upload');
+        $tmpfile = $tempdir . '/' . uniqid('demi_') . '.' . $ext;
+
+        try {
+            $file->copy_content_to($tmpfile);
+            $ch = curl_init(rtrim($engine_url, '/') . '/api/v1/rag/upload-file');
+            $cfile = curl_file_create($tmpfile, $file->get_mimetype() ?: 'application/octet-stream', $file->get_filename());
+            curl_setopt_array($ch, [
+                CURLOPT_POST           => true,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_TIMEOUT        => 45,
+                CURLOPT_HTTPHEADER     => [
+                    'X-Engine-API-Key: ' . $engine_key,
+                    'Accept: application/json',
+                ],
+                CURLOPT_POSTFIELDS     => [
+                    'file'      => $cfile,
+                    'course_id' => $course_id,
+                    'topic'     => $topic,
+                    'filename'  => $file->get_filename(),
+                ],
+            ]);
+            $raw = curl_exec($ch);
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+
+            if ($httpCode >= 200 && $httpCode < 300 && $raw) {
+                $decoded = json_decode($raw, true);
+                if (is_array($decoded)) {
+                    return $decoded;
+                }
+            }
+        } catch (\Throwable $e) {
+            debugging('sync_stored_file_to_demi_engine error: ' . $e->getMessage(), DEBUG_DEVELOPER);
+        } finally {
+            if (file_exists($tmpfile)) {
+                @unlink($tmpfile);
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Generate embeddings for a given text using DEMI Core AI Engine.
      */
-    public static function generate_embedding_for_text(string $text): ?array {
+    public static function generate_embedding_for_text(string $text, int $course_id = 0, string $topic_name = 'General'): ?array {
         $engine_url = get_config('mod_ainotebook', 'demi_engine_url') ?: 'http://localhost:8001';
         $engine_key = get_config('mod_ainotebook', 'demi_engine_key') ?: 'demi_sk_live_master_2026_system';
 
@@ -1560,7 +1631,11 @@ class ai_client {
         ]);
 
         $endpoint = rtrim($engine_url, '/') . '/api/v1/rag/ingest';
-        $raw_response = $curl->post($endpoint, json_encode(['content' => $text, 'topic_name' => 'General']));
+        $raw_response = $curl->post($endpoint, json_encode([
+            'content'    => $text,
+            'course_id'  => $course_id,
+            'topic_name' => $topic_name,
+        ]));
         $result = json_decode($raw_response, true);
         if (isset($result['status']) && $result['status'] === 'success') {
             return [1.0];

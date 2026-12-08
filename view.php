@@ -304,7 +304,7 @@ foreach ($modinfo->get_section_info_all() as $sectionnum => $section) {
                     }
 
                     $is_locked = !$sec_cm->uservisible || !empty($sec_cm->availableinfo);
-                    $restriction_text = !empty($sec_cm->availableinfo) ? strip_tags($sec_cm->availableinfo) : '';
+                    $restriction_text = !empty($sec_cm->availableinfo) ? \mod_ainotebook\ai_client::format_available_info($sec_cm->availableinfo) : '';
                     $is_completed = false;
                     if ($sec_cm->completion > 0) {
                         try {
@@ -362,7 +362,7 @@ foreach ($modinfo->get_section_info_all() as $sectionnum => $section) {
                     }
 
                     $is_locked = !$sec_cm->uservisible || !empty($sec_cm->availableinfo);
-                    $restriction_text = !empty($sec_cm->availableinfo) ? strip_tags($sec_cm->availableinfo) : '';
+                    $restriction_text = !empty($sec_cm->availableinfo) ? \mod_ainotebook\ai_client::format_available_info($sec_cm->availableinfo) : '';
                     $is_completed = false;
                     if ($sec_cm->completion > 0) {
                         try {

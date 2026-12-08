@@ -20,9 +20,40 @@ class ai_client {
         return self::$streamed;
     }
 
+    public static function format_available_info($info): string {
+        global $OUTPUT;
+        if (empty($info)) {
+            return '';
+        }
+        if (is_string($info)) {
+            return trim(strip_tags($info));
+        }
+        if (is_object($info)) {
+            if (isset($OUTPUT) && is_object($OUTPUT) && method_exists($OUTPUT, 'render')) {
+                try {
+                    return trim(preg_replace('/\s+/', ' ', strip_tags((string) $OUTPUT->render($info))));
+                } catch (\Throwable $e) {
+                }
+            }
+            if (isset($info->items) && is_array($info->items)) {
+                $parts = [];
+                foreach ($info->items as $item) {
+                    $text = self::format_available_info($item);
+                    if ($text !== '') {
+                        $parts[] = $text;
+                    }
+                }
+                return implode('; ', $parts);
+            }
+            if (method_exists($info, '__toString')) {
+                return trim(strip_tags((string) $info));
+            }
+        }
+        return 'Locked';
+    }
+
     /**
      * Get a response from the AI.
-    /**
      * Safely fetch course module record by either CM ID or Instance ID.
      */
     public static function get_cm_safe(int $id): \stdClass {
@@ -211,7 +242,8 @@ class ai_client {
                                 $mod_completion = "";
 
                                 if (!$item_cm->uservisible || !empty($item_cm->availableinfo)) {
-                                    $mod_restriction = " [Access Restricted: " . strip_tags($item_cm->availableinfo ?: 'Locked') . "]";
+                                    $restr = self::format_available_info($item_cm->availableinfo);
+                                    $mod_restriction = " [Access Restricted: " . ($restr !== '' ? $restr : 'Locked') . "]";
                                 }
 
                                 if ($item_cm->completion > 0) {
@@ -247,7 +279,8 @@ class ai_client {
                                 $mod_completion = "";
 
                                 if (!$item_cm->uservisible || !empty($item_cm->availableinfo)) {
-                                    $mod_restriction = " [Access Restricted: " . strip_tags($item_cm->availableinfo ?: 'Locked') . "]";
+                                    $restr = self::format_available_info($item_cm->availableinfo);
+                                    $mod_restriction = " [Access Restricted: " . ($restr !== '' ? $restr : 'Locked') . "]";
                                 }
 
                                 if ($item_cm->completion > 0) {
